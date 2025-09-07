@@ -14,6 +14,7 @@ def ensure_deps_installed():
         # These imports are needed for runtime; we only import after helpful error message is possible
         from googleapiclient.discovery import build  # noqa: F401
         from google.oauth2 import service_account  # noqa: F401
+        from google_auth_oauthlib.flow import InstalledAppFlow  # noqa: F401
     except Exception as exc:  # pragma: no cover
         message = (
             "Missing Google API dependencies. Install them first with:\n"
@@ -37,20 +38,62 @@ def extract_spreadsheet_id(spreadsheet: str) -> str:
     )
 
 
-def build_sheets_service(credentials_path: str):
+def build_sheets_service_from_context(ctx: Dict):
     from googleapiclient.discovery import build
     from google.oauth2 import service_account
+    from google.oauth2.credentials import Credentials as UserCredentials
+    from google_auth_oauthlib.flow import InstalledAppFlow
+    from google.auth.transport.requests import Request
 
-    scopes = [
+    base_scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
-        # Include Drive scope if you want to create files
         "https://www.googleapis.com/auth/drive",
     ]
 
-    credentials = service_account.Credentials.from_service_account_file(
-        credentials_path, scopes=scopes
-    )
-    return build("sheets", "v4", credentials=credentials)
+    if ctx.get("type") == "service_account":
+        credentials = service_account.Credentials.from_service_account_file(
+            ctx["credentialsPath"], scopes=base_scopes
+        )
+        return build("sheets", "v4", credentials=credentials)
+
+    if ctx.get("type") == "oauth2":
+        # For whoami and potential future features, include email scopes
+        scopes = base_scopes + [
+            "openid",
+            "https://www.googleapis.com/auth/userinfo.email",
+        ]
+        client_secrets = ctx.get("clientSecretsPath")
+        token_path = ctx.get("tokenPath")
+        flow_mode = (ctx.get("flow") or "local-server").lower()
+
+        creds: Optional[UserCredentials] = None
+        if token_path and os.path.exists(token_path):
+            try:
+                creds = UserCredentials.from_authorized_user_file(token_path, scopes=scopes)
+            except Exception:
+                creds = None
+
+        if creds and creds.expired and creds.refresh_token:
+            try:
+                creds.refresh(Request())
+            except Exception:
+                creds = None
+
+        if creds is None:
+            if flow_mode == "local-server":
+                flow = InstalledAppFlow.from_client_secrets_file(client_secrets, scopes=scopes)
+                creds = flow.run_local_server(port=0)
+            else:
+                flow = InstalledAppFlow.from_client_secrets_file(client_secrets, scopes=scopes)
+                creds = flow.run_console()
+            if token_path:
+                os.makedirs(os.path.dirname(token_path), exist_ok=True)
+                with open(token_path, "w", encoding="utf-8") as tf:
+                    tf.write(creds.to_json())
+
+        return build("sheets", "v4", credentials=creds)
+
+    raise ValueError("Unknown auth context type; expected service_account or oauth2")
 
 
 def coerce_values(
@@ -143,19 +186,38 @@ def _save_config(config: Dict) -> None:
         json.dump(config, f, ensure_ascii=False, indent=2)
 
 
-def _resolve_context_credentials_path(context_name: Optional[str] = None) -> Optional[str]:
+def _resolve_context(context_name: Optional[str] = None) -> Optional[Dict]:
     config = _load_config()
     name = context_name or config.get("currentContext")
     if not name:
         return None
-    ctx = (config.get("contexts") or {}).get(name) or {}
-    if (ctx.get("type") or "service_account") != "service_account":
+    ctx = (config.get("contexts") or {}).get(name)
+    if not ctx:
         return None
-    path = ctx.get("credentialsPath")
-    if not path:
-        return None
-    expanded = os.path.expanduser(os.path.expandvars(path))
-    return expanded if os.path.exists(expanded) else None
+    # Expand paths
+    if ctx.get("type") == "service_account":
+        path = ctx.get("credentialsPath")
+        if path:
+            path = os.path.expanduser(os.path.expandvars(path))
+        if not path or not os.path.exists(path):
+            return None
+        ctx = dict(ctx)
+        ctx["credentialsPath"] = path
+        return ctx
+    if ctx.get("type") == "oauth2":
+        # Expand client secrets and token paths
+        cs = ctx.get("clientSecretsPath")
+        tk = ctx.get("tokenPath")
+        cs_exp = os.path.expanduser(os.path.expandvars(cs)) if cs else None
+        tk_exp = os.path.expanduser(os.path.expandvars(tk)) if tk else None
+        if not cs_exp or not os.path.exists(cs_exp):
+            return None
+        ctx = dict(ctx)
+        ctx["clientSecretsPath"] = cs_exp
+        if tk_exp:
+            ctx["tokenPath"] = tk_exp
+        return ctx
+    return None
 
 
 def _get_sheets_metadata(service, spreadsheet_id: str) -> List[dict]:
@@ -189,7 +251,7 @@ def _find_sheet_by_title_or_id(
 
 def command_read(args: argparse.Namespace) -> None:
     spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
-    service = build_sheets_service(args.credentials)
+    service = build_sheets_service_from_context(args.ctx)
     full_range = _combine_tab_and_range(args.tab, args.range)
     result = (
         service.spreadsheets()
@@ -203,7 +265,7 @@ def command_read(args: argparse.Namespace) -> None:
 
 def command_append(args: argparse.Namespace) -> None:
     spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
-    service = build_sheets_service(args.credentials)
+    service = build_sheets_service_from_context(args.ctx)
     values = coerce_values(args.values or [], args.values_json)
 
     body = {"values": values}
@@ -227,7 +289,7 @@ def command_append(args: argparse.Namespace) -> None:
 
 def command_update(args: argparse.Namespace) -> None:
     spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
-    service = build_sheets_service(args.credentials)
+    service = build_sheets_service_from_context(args.ctx)
     values = coerce_values(args.values or [], args.values_json)
 
     body = {"values": values}
@@ -249,7 +311,7 @@ def command_update(args: argparse.Namespace) -> None:
 
 def command_clear(args: argparse.Namespace) -> None:
     spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
-    service = build_sheets_service(args.credentials)
+    service = build_sheets_service_from_context(args.ctx)
     full_range = _combine_tab_and_range(args.tab, args.range)
     result = (
         service.spreadsheets()
@@ -261,7 +323,7 @@ def command_clear(args: argparse.Namespace) -> None:
 
 
 def command_create(args: argparse.Namespace) -> None:
-    service = build_sheets_service(args.credentials)
+    service = build_sheets_service_from_context(args.ctx)
     body = {"properties": {"title": args.title}}
     if args.sheet:
         body["sheets"] = [{"properties": {"title": args.sheet}}]
@@ -272,7 +334,7 @@ def command_create(args: argparse.Namespace) -> None:
 
 def command_tabs_list(args: argparse.Namespace) -> None:
     spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
-    service = build_sheets_service(args.credentials)
+    service = build_sheets_service_from_context(args.ctx)
     props_list = _get_sheets_metadata(service, spreadsheet_id)
     tabs = [
         {
@@ -289,7 +351,7 @@ def command_tabs_list(args: argparse.Namespace) -> None:
 
 def command_tabs_add(args: argparse.Namespace) -> None:
     spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
-    service = build_sheets_service(args.credentials)
+    service = build_sheets_service_from_context(args.ctx)
     properties: dict = {"title": args.title}
     if args.index is not None:
         properties["index"] = int(args.index)
@@ -313,7 +375,7 @@ def command_tabs_add(args: argparse.Namespace) -> None:
 
 def command_tabs_rename(args: argparse.Namespace) -> None:
     spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
-    service = build_sheets_service(args.credentials)
+    service = build_sheets_service_from_context(args.ctx)
     current = _find_sheet_by_title_or_id(service, spreadsheet_id, title=args.tab)
     body = {
         "requests": [
@@ -341,7 +403,7 @@ def command_tabs_rename(args: argparse.Namespace) -> None:
 
 def command_tabs_delete(args: argparse.Namespace) -> None:
     spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
-    service = build_sheets_service(args.credentials)
+    service = build_sheets_service_from_context(args.ctx)
     current = _find_sheet_by_title_or_id(service, spreadsheet_id, title=args.tab)
     body = {"requests": [{"deleteSheet": {"sheetId": current["sheetId"]}}]}
     service.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body=body).execute()
@@ -350,7 +412,7 @@ def command_tabs_delete(args: argparse.Namespace) -> None:
 
 def command_tabs_duplicate(args: argparse.Namespace) -> None:
     spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
-    service = build_sheets_service(args.credentials)
+    service = build_sheets_service_from_context(args.ctx)
     current = _find_sheet_by_title_or_id(service, spreadsheet_id, title=args.tab)
     dup_req: dict = {
         "duplicateSheet": {
@@ -396,12 +458,28 @@ def command_ctx_add(args: argparse.Namespace) -> None:
     cfg = _load_config()
     contexts = cfg.setdefault("contexts", {})
     ctx_type = args.type
-    if ctx_type != "service_account":
-        raise ValueError("Only service_account type is supported currently")
-    path = os.path.expanduser(os.path.expandvars(args.credentials))
-    if not os.path.exists(path):
-        raise FileNotFoundError(f"Credentials file not found: {args.credentials}")
-    contexts[args.name] = {"type": ctx_type, "credentialsPath": path}
+    if ctx_type == "service_account":
+        if not args.credentials:
+            raise ValueError("--credentials is required for service_account context")
+        path = os.path.expanduser(os.path.expandvars(args.credentials))
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Credentials file not found: {args.credentials}")
+        contexts[args.name] = {"type": ctx_type, "credentialsPath": path}
+    elif ctx_type == "oauth2":
+        if not args.client_secrets:
+            raise ValueError("--client-secrets is required for oauth2 context")
+        cs = os.path.expanduser(os.path.expandvars(args.client_secrets))
+        if not os.path.exists(cs):
+            raise FileNotFoundError(f"Client secrets file not found: {args.client_secrets}")
+        token_path = os.path.expanduser(os.path.expandvars(args.token)) if args.token else None
+        contexts[args.name] = {
+            "type": ctx_type,
+            "clientSecretsPath": cs,
+            "tokenPath": token_path,
+            "flow": args.flow,
+        }
+    else:
+        raise ValueError("Unsupported context type")
     # Do not switch automatically; user calls 'use' explicitly
     _save_config(cfg)
     print(json.dumps({"ok": True, "added": args.name}, ensure_ascii=False))
@@ -446,18 +524,17 @@ def command_whoami(args: argparse.Namespace) -> None:
     print(json.dumps({"ok": True, "currentContext": current, "principal": principal}, ensure_ascii=False))
 
 
-def get_credentials_path(context_name: Optional[str] = None) -> str:
-    # context config (required)
-    ctx_path = _resolve_context_credentials_path(context_name)
-    if ctx_path:
-        return ctx_path
-
-    # not found
-    cfg_dir, cfg_file = _config_paths()
+def get_active_context(context_name: Optional[str] = None) -> Dict:
+    ctx = _resolve_context(context_name)
+    if ctx:
+        return ctx
+    _, cfg_file = _config_paths()
     raise FileNotFoundError(
-        "No credentials available. Set up a context via:\n"
+        "No usable auth context. Configure one via:\n"
         "  oh-sheet auth contexts add --name default --credentials /path/to/key.json\n"
-        "  oh-sheet auth contexts use --name default\n\n"
+        "  or for OAuth2:\n"
+        "  oh-sheet auth contexts add --name user --type oauth2 --client-secrets client_secret.json --token ./tokens/user.json\n"
+        "  oh-sheet auth contexts use --name <name>\n\n"
         f"Checked config: {cfg_file}\n"
     )
 
@@ -571,15 +648,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_ctx_add.add_argument("--name", required=True, help="Context name")
     p_ctx_add.add_argument(
         "--type",
-        choices=["service_account"],
+        choices=["service_account", "oauth2"],
         default="service_account",
-        help="Authentication type (service_account only for now)",
+        help="Authentication type",
     )
     p_ctx_add.add_argument(
         "--credentials",
-        required=True,
-        help="Path to service account JSON for this context",
+        help="Path to service account JSON (when type=service_account)",
     )
+    p_ctx_add.add_argument("--client-secrets", dest="client_secrets", help="Path to OAuth2 client_secrets.json (when type=oauth2)")
+    p_ctx_add.add_argument("--token", dest="token", help="Path to store OAuth2 token (when type=oauth2)")
+    p_ctx_add.add_argument("--flow", choices=["local-server", "console"], default="local-server", help="OAuth2 flow mode (default: local-server)")
     p_ctx_add.set_defaults(func=command_ctx_add)
 
     p_ctx_use = ctx_sub.add_parser("use", help="Set the current context")
@@ -637,8 +716,8 @@ def main():
     parser = build_parser()
     args = parser.parse_args()
 
-    # Resolve credentials for commands that need Sheets access. Auth management
-    # subcommands (auth contexts ...) and whoami read config and may not need credentials.
+    # Resolve context for commands that need Sheets access. Auth management
+    # subcommands (auth contexts ...) and whoami read config and may not need a live credential.
     needs_credentials = True
     if getattr(args, "command", None) == "auth":
         needs_credentials = False
@@ -647,7 +726,7 @@ def main():
             pass
     if needs_credentials:
         try:
-            args.credentials = get_credentials_path(getattr(args, "context", None))
+            args.ctx = get_active_context(getattr(args, "context", None))
         except FileNotFoundError as exc:
             print(str(exc), file=sys.stderr)
             sys.exit(2)

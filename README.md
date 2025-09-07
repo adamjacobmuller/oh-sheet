@@ -15,11 +15,18 @@ A minimal command‑line tool to interact with Google Sheets using a Google Clou
 
 Set up authentication contexts (recommended):
 ```bash
-# Add and select a context
+# Add and select a service account context
 ./oh-sheet auth contexts add --name default --credentials credentials/service_account.json
 ./oh-sheet auth contexts use --name default
 ./oh-sheet auth whoami
 ./oh-sheet read --spreadsheet SPREADSHEET_ID --tab 'Sheet1' --range 'A1:B2'
+
+# Or create an OAuth2 user context (opens browser on first use)
+./oh-sheet auth contexts add --name user \
+  --type oauth2 \
+  --client-secrets credentials/client_secret.json \
+  --token .tokens/user.json
+./oh-sheet auth contexts use --name user
 ```
 
 ### 3) Install dependencies
