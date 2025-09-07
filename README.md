@@ -13,15 +13,9 @@ A minimal command‑line tool to interact with Google Sheets using a Google Clou
 3. Save the JSON in this repo, e.g. `credentials/service_account.json`.
 4. Share any target spreadsheet with the service account's email as Editor.
 
-Export the path or pass it to the CLI:
+Set up authentication contexts (recommended):
 ```bash
-# Option A: environment variable (recommended)
-export GOOGLE_APPLICATION_CREDENTIALS=credentials/service_account.json
-
-# Option B: pass via flag (explicit)
-./oh-sheet --credentials credentials/service_account.json read --spreadsheet SPREADSHEET_ID --tab 'Sheet1' --range 'A1:B2'
-
-# Option C: contexts (recommended for multiple accounts)
+# Add and select a context
 ./oh-sheet auth contexts add --name default --credentials credentials/service_account.json
 ./oh-sheet auth contexts use --name default
 ./oh-sheet auth whoami

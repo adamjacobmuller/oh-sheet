@@ -143,12 +143,12 @@ def _save_config(config: Dict) -> None:
         json.dump(config, f, ensure_ascii=False, indent=2)
 
 
-def _resolve_context_credentials_path() -> Optional[str]:
+def _resolve_context_credentials_path(context_name: Optional[str] = None) -> Optional[str]:
     config = _load_config()
-    current = config.get("currentContext")
-    if not current:
+    name = context_name or config.get("currentContext")
+    if not name:
         return None
-    ctx = (config.get("contexts") or {}).get(current) or {}
+    ctx = (config.get("contexts") or {}).get(name) or {}
     if (ctx.get("type") or "service_account") != "service_account":
         return None
     path = ctx.get("credentialsPath")
@@ -446,33 +446,18 @@ def command_whoami(args: argparse.Namespace) -> None:
     print(json.dumps({"ok": True, "currentContext": current, "principal": principal}, ensure_ascii=False))
 
 
-def get_credentials_path(cli_value: Optional[str]) -> str:
-    # 1) explicit CLI flag wins
-    if cli_value:
-        candidate = os.path.expanduser(os.path.expandvars(cli_value))
-        if not os.path.exists(candidate):
-            raise FileNotFoundError(f"Credentials file not found: {cli_value}")
-        return candidate
-
-    # 2) context config
-    ctx_path = _resolve_context_credentials_path()
+def get_credentials_path(context_name: Optional[str] = None) -> str:
+    # context config (required)
+    ctx_path = _resolve_context_credentials_path(context_name)
     if ctx_path:
         return ctx_path
 
-    # 3) env var
-    env_value = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
-    if env_value:
-        candidate = os.path.expanduser(os.path.expandvars(env_value))
-        if os.path.exists(candidate):
-            return candidate
-
-    # 4) not found
+    # not found
     cfg_dir, cfg_file = _config_paths()
     raise FileNotFoundError(
-        "No credentials available. Either:\n"
-        "  - pass --credentials /path/to/service_account.json, or\n"
-        "  - set up a context via: 'oh-sheet auth contexts add --name default --credentials /path/to/key.json' and 'oh-sheet auth contexts use --name default', or\n"
-        "  - export GOOGLE_APPLICATION_CREDENTIALS=/path/to/service_account.json\n\n"
+        "No credentials available. Set up a context via:\n"
+        "  oh-sheet auth contexts add --name default --credentials /path/to/key.json\n"
+        "  oh-sheet auth contexts use --name default\n\n"
         f"Checked config: {cfg_file}\n"
     )
 
@@ -486,9 +471,9 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--credentials",
+        "--context",
         help=(
-            "Path to service account JSON. If omitted, uses $GOOGLE_APPLICATION_CREDENTIALS."
+            "Authentication context name to use (overrides currentContext)."
         ),
     )
 
@@ -662,7 +647,7 @@ def main():
             pass
     if needs_credentials:
         try:
-            args.credentials = get_credentials_path(getattr(args, "credentials", None))
+            args.credentials = get_credentials_path(getattr(args, "context", None))
         except FileNotFoundError as exc:
             print(str(exc), file=sys.stderr)
             sys.exit(2)
