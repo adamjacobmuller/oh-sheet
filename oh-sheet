@@ -6,7 +6,7 @@ import json
 import os
 import re
 import sys
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 
 def ensure_deps_installed():
@@ -106,6 +106,56 @@ def _combine_tab_and_range(tab: Optional[str], a1_range: str) -> str:
         safe_tab = tab.replace("'", "''")
         return f"'{safe_tab}'!{a1_range}"
     return a1_range
+
+
+# -----------------------
+# Auth contexts management
+# -----------------------
+
+def _config_paths() -> Tuple[str, str]:
+    """Return (config_dir, config_file_path). Respects $OH_SHEET_CONFIG if set."""
+    env_cfg = os.environ.get("OH_SHEET_CONFIG")
+    if env_cfg:
+        cfg_path = os.path.expanduser(os.path.expandvars(env_cfg))
+        cfg_dir = os.path.dirname(cfg_path)
+        return (cfg_dir, cfg_path)
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        cfg_dir = os.path.join(os.path.expanduser(xdg), "oh-sheet")
+    else:
+        cfg_dir = os.path.join(os.path.expanduser("~/.config"), "oh-sheet")
+    return (cfg_dir, os.path.join(cfg_dir, "config.json"))
+
+
+def _load_config() -> Dict:
+    _, cfg_path = _config_paths()
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"currentContext": None, "contexts": {}}
+
+
+def _save_config(config: Dict) -> None:
+    cfg_dir, cfg_path = _config_paths()
+    os.makedirs(cfg_dir, exist_ok=True)
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        json.dump(config, f, ensure_ascii=False, indent=2)
+
+
+def _resolve_context_credentials_path() -> Optional[str]:
+    config = _load_config()
+    current = config.get("currentContext")
+    if not current:
+        return None
+    ctx = (config.get("contexts") or {}).get(current) or {}
+    if (ctx.get("type") or "service_account") != "service_account":
+        return None
+    path = ctx.get("credentialsPath")
+    if not path:
+        return None
+    expanded = os.path.expanduser(os.path.expandvars(path))
+    return expanded if os.path.exists(expanded) else None
 
 
 def _get_sheets_metadata(service, spreadsheet_id: str) -> List[dict]:
@@ -322,16 +372,108 @@ def command_tabs_duplicate(args: argparse.Namespace) -> None:
     )
 
 
+def command_ctx_list(args: argparse.Namespace) -> None:
+    cfg = _load_config()
+    current = cfg.get("currentContext")
+    contexts = cfg.get("contexts") or {}
+    out = {
+        "ok": True,
+        "currentContext": current,
+        "contexts": [
+            {
+                "name": name,
+                "type": ctx.get("type"),
+                # Only show basename of credentials path to avoid leaking full path
+                "credentials": os.path.basename(ctx.get("credentialsPath", "")),
+            }
+            for name, ctx in contexts.items()
+        ],
+    }
+    print(json.dumps(out, ensure_ascii=False))
+
+
+def command_ctx_add(args: argparse.Namespace) -> None:
+    cfg = _load_config()
+    contexts = cfg.setdefault("contexts", {})
+    ctx_type = args.type
+    if ctx_type != "service_account":
+        raise ValueError("Only service_account type is supported currently")
+    path = os.path.expanduser(os.path.expandvars(args.credentials))
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Credentials file not found: {args.credentials}")
+    contexts[args.name] = {"type": ctx_type, "credentialsPath": path}
+    # Do not switch automatically; user calls 'use' explicitly
+    _save_config(cfg)
+    print(json.dumps({"ok": True, "added": args.name}, ensure_ascii=False))
+
+
+def command_ctx_use(args: argparse.Namespace) -> None:
+    cfg = _load_config()
+    contexts = cfg.get("contexts") or {}
+    if args.name not in contexts:
+        raise ValueError(f"No such context: {args.name}")
+    cfg["currentContext"] = args.name
+    _save_config(cfg)
+    print(json.dumps({"ok": True, "currentContext": args.name}, ensure_ascii=False))
+
+
+def command_ctx_delete(args: argparse.Namespace) -> None:
+    cfg = _load_config()
+    contexts = cfg.get("contexts") or {}
+    if args.name not in contexts:
+        raise ValueError(f"No such context: {args.name}")
+    contexts.pop(args.name)
+    if cfg.get("currentContext") == args.name:
+        cfg["currentContext"] = None
+    _save_config(cfg)
+    print(json.dumps({"ok": True, "deleted": args.name}, ensure_ascii=False))
+
+
+def command_whoami(args: argparse.Namespace) -> None:
+    cfg = _load_config()
+    current = cfg.get("currentContext")
+    ctx = (cfg.get("contexts") or {}).get(current) if current else None
+    principal = None
+    if ctx and (ctx.get("type") == "service_account"):
+        try:
+            # Read client_email from JSON without constructing creds
+            path = ctx.get("credentialsPath")
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            principal = data.get("client_email")
+        except Exception:
+            principal = None
+    print(json.dumps({"ok": True, "currentContext": current, "principal": principal}, ensure_ascii=False))
+
+
 def get_credentials_path(cli_value: Optional[str]) -> str:
+    # 1) explicit CLI flag wins
     if cli_value:
-        if not os.path.exists(cli_value):
+        candidate = os.path.expanduser(os.path.expandvars(cli_value))
+        if not os.path.exists(candidate):
             raise FileNotFoundError(f"Credentials file not found: {cli_value}")
-        return cli_value
+        return candidate
+
+    # 2) context config
+    ctx_path = _resolve_context_credentials_path()
+    if ctx_path:
+        return ctx_path
+
+    # 3) env var
     env_value = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
-    if env_value and os.path.exists(env_value):
-        return env_value
+    if env_value:
+        candidate = os.path.expanduser(os.path.expandvars(env_value))
+        if os.path.exists(candidate):
+            return candidate
+
+    # 4) not found
+    cfg_dir, cfg_file = _config_paths()
     raise FileNotFoundError(
-        "Credentials not provided. Use --credentials or set GOOGLE_APPLICATION_CREDENTIALS."
+        "No credentials available. Either:\n"
+        "  - pass --credentials /path/to/service_account.json, or\n"
+        "  - set up a context via: 'oh-sheet auth contexts add --name default --credentials /path/to/key.json' and 'oh-sheet auth contexts use --name default', or\n"
+        "  - export GOOGLE_APPLICATION_CREDENTIALS=/path/to/service_account.json\n\n"
+        f"Checked config: {cfg_file}\n"
     )
 
 
@@ -429,6 +571,44 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_create.set_defaults(func=command_create)
 
+    # auth contexts management
+    p_auth = subparsers.add_parser("auth", help="Authentication and contexts management")
+    auth_sub = p_auth.add_subparsers(dest="auth_command", required=True)
+
+    # auth contexts ...
+    p_auth_ctx = auth_sub.add_parser("contexts", help="Manage auth contexts")
+    ctx_sub = p_auth_ctx.add_subparsers(dest="ctx_command", required=True)
+
+    p_ctx_list = ctx_sub.add_parser("list", help="List configured contexts")
+    p_ctx_list.set_defaults(func=command_ctx_list)
+
+    p_ctx_add = ctx_sub.add_parser("add", help="Add or update a context")
+    p_ctx_add.add_argument("--name", required=True, help="Context name")
+    p_ctx_add.add_argument(
+        "--type",
+        choices=["service_account"],
+        default="service_account",
+        help="Authentication type (service_account only for now)",
+    )
+    p_ctx_add.add_argument(
+        "--credentials",
+        required=True,
+        help="Path to service account JSON for this context",
+    )
+    p_ctx_add.set_defaults(func=command_ctx_add)
+
+    p_ctx_use = ctx_sub.add_parser("use", help="Set the current context")
+    p_ctx_use.add_argument("--name", required=True, help="Context name to use")
+    p_ctx_use.set_defaults(func=command_ctx_use)
+
+    p_ctx_delete = ctx_sub.add_parser("delete", help="Delete a context")
+    p_ctx_delete.add_argument("--name", required=True, help="Context name to delete")
+    p_ctx_delete.set_defaults(func=command_ctx_delete)
+
+    # auth whoami
+    p_whoami = auth_sub.add_parser("whoami", help="Show active context and principal")
+    p_whoami.set_defaults(func=command_whoami)
+
     # tabs management
     p_tabs = subparsers.add_parser("tabs", help="Manage sheet tabs")
     tabs_sub = p_tabs.add_subparsers(dest="tabs_command", required=True)
@@ -472,12 +652,20 @@ def main():
     parser = build_parser()
     args = parser.parse_args()
 
-    # Resolve credentials now for a clearer error if missing
-    try:
-        args.credentials = get_credentials_path(args.credentials)
-    except FileNotFoundError as exc:
-        print(str(exc), file=sys.stderr)
-        sys.exit(2)
+    # Resolve credentials for commands that need Sheets access. Auth management
+    # subcommands (auth contexts ...) and whoami read config and may not need credentials.
+    needs_credentials = True
+    if getattr(args, "command", None) == "auth":
+        needs_credentials = False
+        if getattr(args, "auth_command", None) == "whoami":
+            # whoami may attempt token inspection if available, but not required
+            pass
+    if needs_credentials:
+        try:
+            args.credentials = get_credentials_path(getattr(args, "credentials", None))
+        except FileNotFoundError as exc:
+            print(str(exc), file=sys.stderr)
+            sys.exit(2)
 
     try:
         args.func(args)
