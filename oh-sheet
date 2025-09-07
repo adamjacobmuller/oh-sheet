@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+
+import argparse
+import csv
+import json
+import os
+import re
+import sys
+from typing import List, Optional
+
+
+def ensure_deps_installed():
+    try:
+        # These imports are needed for runtime; we only import after helpful error message is possible
+        from googleapiclient.discovery import build  # noqa: F401
+        from google.oauth2 import service_account  # noqa: F401
+    except Exception as exc:  # pragma: no cover
+        message = (
+            "Missing Google API dependencies. Install them first with:\n"
+            "  python3 -m pip install -r requirements.txt\n\n"
+            f"Underlying error: {exc}\n"
+        )
+        print(message, file=sys.stderr)
+        sys.exit(2)
+
+
+def extract_spreadsheet_id(spreadsheet: str) -> str:
+    """Accepts a Spreadsheet URL or raw ID and returns the ID."""
+    url_match = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", spreadsheet)
+    if url_match:
+        return url_match.group(1)
+    # If it's not a URL, assume it's an ID-like token
+    if re.fullmatch(r"[a-zA-Z0-9-_]+", spreadsheet):
+        return spreadsheet
+    raise ValueError(
+        "Unable to extract spreadsheet ID. Provide a full URL or the raw ID."
+    )
+
+
+def build_sheets_service(credentials_path: str):
+    from googleapiclient.discovery import build
+    from google.oauth2 import service_account
+
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        # Include Drive scope if you want to create files
+        "https://www.googleapis.com/auth/drive",
+    ]
+
+    credentials = service_account.Credentials.from_service_account_file(
+        credentials_path, scopes=scopes
+    )
+    return build("sheets", "v4", credentials=credentials)
+
+
+def coerce_values(
+    values_args: List[str], values_json: Optional[str]
+) -> List[List[str]]:
+    if values_json:
+        try:
+            parsed = json.loads(values_json)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON for --values-json: {exc}") from exc
+        if not isinstance(parsed, list):
+            raise ValueError("--values-json must be a JSON array of arrays")
+        # Normalize to list[list[str]]
+        normalized: List[List[str]] = []
+        for row in parsed:
+            if not isinstance(row, list):
+                raise ValueError("--values-json must be a JSON array of arrays")
+            normalized.append([str(cell) for cell in row])
+        return normalized
+
+    if not values_args:
+        raise ValueError("Provide either --values or --values-json")
+
+    values: List[List[str]] = []
+    for row in values_args:
+        # Split CSV-ish strings by comma; allow escaping commas via \,
+        parts = re.split(r"(?<!\\),", row)
+        # Unescape commas
+        parts = [p.replace("\\,", ",").strip() for p in parts]
+        values.append(parts)
+    return values
+
+
+def print_values(values: List[List[str]], fmt: str) -> None:
+    if fmt == "json":
+        print(json.dumps(values, ensure_ascii=False))
+        return
+    dialect = "excel" if fmt == "csv" else "excel-tab"
+    writer = csv.writer(sys.stdout, dialect=dialect)
+    for row in values:
+        writer.writerow(row)
+
+
+def _combine_tab_and_range(tab: Optional[str], a1_range: str) -> str:
+    """Return full A1 range, prefixing with tab if provided.
+
+    - If tab is provided and a1_range already contains a '!', raise for clarity.
+    - Always quote the tab name to be safe, doubling single quotes per A1 rules.
+    """
+    if tab:
+        if "!" in a1_range:
+            raise ValueError("--range should not include a tab when --tab is provided")
+        safe_tab = tab.replace("'", "''")
+        return f"'{safe_tab}'!{a1_range}"
+    return a1_range
+
+
+def _get_sheets_metadata(service, spreadsheet_id: str) -> List[dict]:
+    meta = (
+        service.spreadsheets()
+        .get(
+            spreadsheetId=spreadsheet_id,
+            fields="sheets(properties(sheetId,title,index,gridProperties(rowCount,columnCount)))",
+        )
+        .execute()
+    )
+    return [s.get("properties", {}) for s in meta.get("sheets", [])]
+
+
+def _find_sheet_by_title_or_id(
+    service, spreadsheet_id: str, title: Optional[str] = None, sheet_id: Optional[int] = None
+) -> dict:
+    props_list = _get_sheets_metadata(service, spreadsheet_id)
+    if sheet_id is not None:
+        for p in props_list:
+            if p.get("sheetId") == sheet_id:
+                return p
+        raise ValueError(f"No sheet with sheetId={sheet_id} exists")
+    if title is not None:
+        for p in props_list:
+            if p.get("title") == title:
+                return p
+        raise ValueError(f"No sheet/tab named '{title}' exists")
+    raise ValueError("Provide either a title or sheet_id")
+
+
+def command_read(args: argparse.Namespace) -> None:
+    spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
+    service = build_sheets_service(args.credentials)
+    full_range = _combine_tab_and_range(args.tab, args.range)
+    result = (
+        service.spreadsheets()
+        .values()
+        .get(spreadsheetId=spreadsheet_id, range=full_range)
+        .execute()
+    )
+    values = result.get("values", [])
+    print_values(values, args.format)
+
+
+def command_append(args: argparse.Namespace) -> None:
+    spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
+    service = build_sheets_service(args.credentials)
+    values = coerce_values(args.values or [], args.values_json)
+
+    body = {"values": values}
+    full_range = _combine_tab_and_range(args.tab, args.range)
+    result = (
+        service.spreadsheets()
+        .values()
+        .append(
+            spreadsheetId=spreadsheet_id,
+            range=full_range,
+            valueInputOption=args.input_option,
+            insertDataOption="INSERT_ROWS",
+            body=body,
+        )
+        .execute()
+    )
+    updates = result.get("updates", {})
+    updated = updates.get("updatedCells") or updates.get("updatedRows")
+    print(json.dumps({"ok": True, "updated": updated}, ensure_ascii=False))
+
+
+def command_update(args: argparse.Namespace) -> None:
+    spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
+    service = build_sheets_service(args.credentials)
+    values = coerce_values(args.values or [], args.values_json)
+
+    body = {"values": values}
+    full_range = _combine_tab_and_range(args.tab, args.range)
+    result = (
+        service.spreadsheets()
+        .values()
+        .update(
+            spreadsheetId=spreadsheet_id,
+            range=full_range,
+            valueInputOption=args.input_option,
+            body=body,
+        )
+        .execute()
+    )
+    updated = result.get("updatedCells") or result.get("updatedRows")
+    print(json.dumps({"ok": True, "updated": updated}, ensure_ascii=False))
+
+
+def command_clear(args: argparse.Namespace) -> None:
+    spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
+    service = build_sheets_service(args.credentials)
+    full_range = _combine_tab_and_range(args.tab, args.range)
+    result = (
+        service.spreadsheets()
+        .values()
+        .clear(spreadsheetId=spreadsheet_id, range=full_range, body={})
+        .execute()
+    )
+    print(json.dumps({"ok": True, "clearedRange": result.get("clearedRange")}, ensure_ascii=False))
+
+
+def command_create(args: argparse.Namespace) -> None:
+    service = build_sheets_service(args.credentials)
+    body = {"properties": {"title": args.title}}
+    if args.sheet:
+        body["sheets"] = [{"properties": {"title": args.sheet}}]
+    result = service.spreadsheets().create(body=body, fields="spreadsheetId").execute()
+    spreadsheet_id = result.get("spreadsheetId")
+    print(json.dumps({"ok": True, "spreadsheetId": spreadsheet_id}, ensure_ascii=False))
+
+
+def command_tabs_list(args: argparse.Namespace) -> None:
+    spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
+    service = build_sheets_service(args.credentials)
+    props_list = _get_sheets_metadata(service, spreadsheet_id)
+    tabs = [
+        {
+            "sheetId": p.get("sheetId"),
+            "title": p.get("title"),
+            "index": p.get("index"),
+            "rowCount": (p.get("gridProperties") or {}).get("rowCount"),
+            "columnCount": (p.get("gridProperties") or {}).get("columnCount"),
+        }
+        for p in props_list
+    ]
+    print(json.dumps({"ok": True, "tabs": tabs}, ensure_ascii=False))
+
+
+def command_tabs_add(args: argparse.Namespace) -> None:
+    spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
+    service = build_sheets_service(args.credentials)
+    properties: dict = {"title": args.title}
+    if args.index is not None:
+        properties["index"] = int(args.index)
+    grid: dict = {}
+    if args.rows is not None:
+        grid["rowCount"] = int(args.rows)
+    if args.cols is not None:
+        grid["columnCount"] = int(args.cols)
+    if grid:
+        properties["gridProperties"] = grid
+    body = {"requests": [{"addSheet": {"properties": properties}}]}
+    result = service.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body=body).execute()
+    added = ((result.get("replies") or [{}])[0].get("addSheet") or {}).get("properties") or {}
+    print(
+        json.dumps(
+            {"ok": True, "sheetId": added.get("sheetId"), "title": added.get("title")},
+            ensure_ascii=False,
+        )
+    )
+
+
+def command_tabs_rename(args: argparse.Namespace) -> None:
+    spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
+    service = build_sheets_service(args.credentials)
+    current = _find_sheet_by_title_or_id(service, spreadsheet_id, title=args.tab)
+    body = {
+        "requests": [
+            {
+                "updateSheetProperties": {
+                    "properties": {"sheetId": current["sheetId"], "title": args.new_title},
+                    "fields": "title",
+                }
+            }
+        ]
+    }
+    service.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body=body).execute()
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "sheetId": current["sheetId"],
+                "oldTitle": current["title"],
+                "newTitle": args.new_title,
+            },
+            ensure_ascii=False,
+        )
+    )
+
+
+def command_tabs_delete(args: argparse.Namespace) -> None:
+    spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
+    service = build_sheets_service(args.credentials)
+    current = _find_sheet_by_title_or_id(service, spreadsheet_id, title=args.tab)
+    body = {"requests": [{"deleteSheet": {"sheetId": current["sheetId"]}}]}
+    service.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body=body).execute()
+    print(json.dumps({"ok": True, "sheetId": current["sheetId"], "title": current["title"]}, ensure_ascii=False))
+
+
+def command_tabs_duplicate(args: argparse.Namespace) -> None:
+    spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
+    service = build_sheets_service(args.credentials)
+    current = _find_sheet_by_title_or_id(service, spreadsheet_id, title=args.tab)
+    dup_req: dict = {
+        "duplicateSheet": {
+            "sourceSheetId": current["sheetId"],
+        }
+    }
+    if args.index is not None:
+        dup_req["duplicateSheet"]["insertSheetIndex"] = int(args.index)
+    if args.new_title:
+        dup_req["duplicateSheet"]["newSheetName"] = args.new_title
+    body = {"requests": [dup_req]}
+    result = service.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body=body).execute()
+    props = ((result.get("replies") or [{}])[0].get("duplicateSheet") or {}).get("properties") or {}
+    print(
+        json.dumps(
+            {"ok": True, "sheetId": props.get("sheetId"), "title": props.get("title")},
+            ensure_ascii=False,
+        )
+    )
+
+
+def get_credentials_path(cli_value: Optional[str]) -> str:
+    if cli_value:
+        if not os.path.exists(cli_value):
+            raise FileNotFoundError(f"Credentials file not found: {cli_value}")
+        return cli_value
+    env_value = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+    if env_value and os.path.exists(env_value):
+        return env_value
+    raise FileNotFoundError(
+        "Credentials not provided. Use --credentials or set GOOGLE_APPLICATION_CREDENTIALS."
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="oh-sheet",
+        description=(
+            "Minimal Google Sheets CLI using a Google Cloud service account. "
+            "Share your target Sheet with the service account email to grant access."
+        ),
+    )
+    parser.add_argument(
+        "--credentials",
+        help=(
+            "Path to service account JSON. If omitted, uses $GOOGLE_APPLICATION_CREDENTIALS."
+        ),
+    )
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # read
+    p_read = subparsers.add_parser("read", help="Read values from a range")
+    p_read.add_argument("--spreadsheet", required=True, help="Spreadsheet ID or full URL")
+    p_read.add_argument("--range", required=True, help="A1 range part, e.g. A1:C5")
+    p_read.add_argument("--tab", help="Sheet/tab name. Use with --range.")
+    p_read.add_argument(
+        "--format",
+        choices=["csv", "tsv", "json"],
+        default="csv",
+        help="Output format; default csv",
+    )
+    p_read.set_defaults(func=command_read)
+
+    # append
+    p_append = subparsers.add_parser("append", help="Append rows to a range")
+    p_append.add_argument("--spreadsheet", required=True, help="Spreadsheet ID or full URL")
+    p_append.add_argument("--range", required=True, help="A1 range to anchor append, e.g. A1")
+    p_append.add_argument("--tab", help="Sheet/tab name. Use with --range.")
+    p_append.add_argument(
+        "--values",
+        action="append",
+        help=(
+            "Provide one row per --values, comma-separated. Escape commas with \\,. "
+            "Example: --values 'A,B,C' --values '1,2,3'"
+        ),
+    )
+    p_append.add_argument(
+        "--values-json",
+        help="Alternative: JSON array of arrays, e.g. [[\"A\",\"B\"]]",
+    )
+    p_append.add_argument(
+        "--input-option",
+        choices=["RAW", "USER_ENTERED"],
+        default="USER_ENTERED",
+        help="Value input option; default USER_ENTERED",
+    )
+    p_append.set_defaults(func=command_append)
+
+    # update
+    p_update = subparsers.add_parser("update", help="Overwrite a range with provided values")
+    p_update.add_argument("--spreadsheet", required=True, help="Spreadsheet ID or full URL")
+    p_update.add_argument("--range", required=True, help="A1 range to update, e.g. A1:C2")
+    p_update.add_argument("--tab", help="Sheet/tab name. Use with --range.")
+    p_update.add_argument(
+        "--values",
+        action="append",
+        help=(
+            "Provide one row per --values, comma-separated. Escape commas with \\,."
+        ),
+    )
+    p_update.add_argument(
+        "--values-json",
+        help="Alternative: JSON array of arrays, e.g. [[\"A\",\"B\"]]",
+    )
+    p_update.add_argument(
+        "--input-option",
+        choices=["RAW", "USER_ENTERED"],
+        default="USER_ENTERED",
+        help="Value input option; default USER_ENTERED",
+    )
+    p_update.set_defaults(func=command_update)
+
+    # clear
+    p_clear = subparsers.add_parser("clear", help="Clear values in a range")
+    p_clear.add_argument("--spreadsheet", required=True, help="Spreadsheet ID or full URL")
+    p_clear.add_argument("--range", required=True, help="A1 range to clear, e.g. A:C or A1:C10")
+    p_clear.add_argument("--tab", help="Sheet/tab name. Use with --range.")
+    p_clear.set_defaults(func=command_clear)
+
+    # create
+    p_create = subparsers.add_parser("create", help="Create a new spreadsheet")
+    p_create.add_argument("--title", required=True, help="Spreadsheet title")
+    p_create.add_argument(
+        "--sheet", help="Optional initial sheet/tab title; defaults to 'Sheet1'"
+    )
+    p_create.set_defaults(func=command_create)
+
+    # tabs management
+    p_tabs = subparsers.add_parser("tabs", help="Manage sheet tabs")
+    tabs_sub = p_tabs.add_subparsers(dest="tabs_command", required=True)
+
+    p_tabs_list = tabs_sub.add_parser("list", help="List all tabs in a spreadsheet")
+    p_tabs_list.add_argument("--spreadsheet", required=True, help="Spreadsheet ID or full URL")
+    p_tabs_list.set_defaults(func=command_tabs_list)
+
+    p_tabs_add = tabs_sub.add_parser("add", help="Add a new tab")
+    p_tabs_add.add_argument("--spreadsheet", required=True, help="Spreadsheet ID or full URL")
+    p_tabs_add.add_argument("--title", required=True, help="New tab title")
+    p_tabs_add.add_argument("--index", type=int, help="Insert position (0-based)")
+    p_tabs_add.add_argument("--rows", type=int, help="Initial row count")
+    p_tabs_add.add_argument("--cols", type=int, help="Initial column count")
+    p_tabs_add.set_defaults(func=command_tabs_add)
+
+    p_tabs_rename = tabs_sub.add_parser("rename", help="Rename an existing tab")
+    p_tabs_rename.add_argument("--spreadsheet", required=True, help="Spreadsheet ID or full URL")
+    p_tabs_rename.add_argument("--tab", required=True, help="Current tab title")
+    p_tabs_rename.add_argument("--new-title", dest="new_title", required=True, help="New tab title")
+    p_tabs_rename.set_defaults(func=command_tabs_rename)
+
+    p_tabs_delete = tabs_sub.add_parser("delete", help="Delete a tab")
+    p_tabs_delete.add_argument("--spreadsheet", required=True, help="Spreadsheet ID or full URL")
+    p_tabs_delete.add_argument("--tab", required=True, help="Tab title to delete")
+    p_tabs_delete.set_defaults(func=command_tabs_delete)
+
+    p_tabs_duplicate = tabs_sub.add_parser("duplicate", help="Duplicate a tab")
+    p_tabs_duplicate.add_argument("--spreadsheet", required=True, help="Spreadsheet ID or full URL")
+    p_tabs_duplicate.add_argument("--tab", required=True, help="Source tab title")
+    p_tabs_duplicate.add_argument("--new-title", dest="new_title", help="New tab title for duplicate")
+    p_tabs_duplicate.add_argument("--index", type=int, help="Insert position (0-based)")
+    p_tabs_duplicate.set_defaults(func=command_tabs_duplicate)
+
+    return parser
+
+
+def main():
+    ensure_deps_installed()
+
+    parser = build_parser()
+    args = parser.parse_args()
+
+    # Resolve credentials now for a clearer error if missing
+    try:
+        args.credentials = get_credentials_path(args.credentials)
+    except FileNotFoundError as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(2)
+
+    try:
+        args.func(args)
+    except Exception as exc:  # pragma: no cover
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
