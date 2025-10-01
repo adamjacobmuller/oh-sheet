@@ -438,20 +438,53 @@ def command_ctx_list(args: argparse.Namespace) -> None:
     cfg = _load_config()
     current = cfg.get("currentContext")
     contexts = cfg.get("contexts") or {}
-    out = {
-        "ok": True,
-        "currentContext": current,
-        "contexts": [
-            {
-                "name": name,
-                "type": ctx.get("type"),
-                # Only show basename of credentials path to avoid leaking full path
-                "credentials": os.path.basename(ctx.get("credentialsPath", "")),
-            }
-            for name, ctx in contexts.items()
-        ],
-    }
-    print(json.dumps(out, ensure_ascii=False))
+
+    # Build structured list for potential JSON output
+    items = []
+    for name, ctx in contexts.items():
+        ctx_type = ctx.get("type")
+        details = ""
+        if ctx_type == "service_account":
+            details = os.path.basename(ctx.get("credentialsPath", ""))
+        elif ctx_type == "oauth2":
+            token = os.path.basename((ctx.get("tokenPath") or ""))
+            client = os.path.basename((ctx.get("clientSecretsPath") or ""))
+            details = token or client
+        items.append({
+            "name": name,
+            "type": ctx_type,
+            "details": details,
+            "current": name == current,
+        })
+
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, "currentContext": current, "contexts": items}, ensure_ascii=False))
+        return
+
+    # Table output
+    headers = ["CUR", "NAME", "TYPE", "DETAILS"]
+    rows = []
+    for it in items:
+        rows.append([
+            "*" if it["current"] else "",
+            it["name"] or "",
+            it["type"] or "",
+            it["details"] or "",
+        ])
+
+    # Compute column widths
+    widths = [len(h) for h in headers]
+    for r in rows:
+        for i, cell in enumerate(r):
+            widths[i] = max(widths[i], len(cell))
+
+    def fmt_row(r):
+        return "  ".join(cell.ljust(widths[i]) for i, cell in enumerate(r))
+
+    print(fmt_row(headers))
+    print(fmt_row(["-" * w for w in widths]))
+    for r in rows:
+        print(fmt_row(r))
 
 
 def command_ctx_add(args: argparse.Namespace) -> None:
@@ -642,6 +675,7 @@ def build_parser() -> argparse.ArgumentParser:
     ctx_sub = p_auth_ctx.add_subparsers(dest="ctx_command", required=True)
 
     p_ctx_list = ctx_sub.add_parser("list", help="List configured contexts")
+    p_ctx_list.add_argument("--json", action="store_true", help="Output JSON instead of a table")
     p_ctx_list.set_defaults(func=command_ctx_list)
 
     p_ctx_add = ctx_sub.add_parser("add", help="Add or update a context")
