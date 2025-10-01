@@ -570,34 +570,53 @@ def command_tables_create(args: argparse.Namespace) -> None:
     # Parse the range
     table_range = _parse_table_range(args.range)
 
-    # Build table properties
-    table_properties = {
-        "range": table_range,
-    }
-
-    if args.header_rows is not None:
-        table_properties["headerRowIndex"] = int(args.header_rows) - 1  # 0-based
-
-    if args.banded_rows:
-        table_properties["bandedRows"] = {
-            "startRowIndex": table_range.get("startRowIndex", 0),
-            "endRowIndex": table_range.get("endRowIndex", 100),
-        }
-
+    # Create table with just the range first (API only allows range during creation)
     body = {
         "requests": [{
             "addTable": {
-                "table": table_properties
+                "table": {
+                    "range": table_range,
+                }
             }
         }]
     }
 
     result = service.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body=body).execute()
     table_result = ((result.get("replies") or [{}])[0].get("addTable") or {})
+    table_id = table_result.get("tableId")
+
+    # If additional properties were requested, update the table in a separate call
+    if args.header_rows is not None or args.banded_rows:
+        update_fields = []
+        table_updates = {}
+
+        if args.header_rows is not None:
+            table_updates["headerRowIndex"] = int(args.header_rows) - 1  # 0-based
+            update_fields.append("headerRowIndex")
+
+        if args.banded_rows:
+            table_updates["bandedRows"] = {
+                "startRowIndex": table_range.get("startRowIndex", 0),
+                "endRowIndex": table_range.get("endRowIndex", 100),
+            }
+            update_fields.append("bandedRows")
+
+        update_body = {
+            "requests": [{
+                "updateTable": {
+                    "tableId": table_id,
+                    "table": table_updates,
+                    "fields": ",".join(update_fields)
+                }
+            }]
+        }
+
+        # Make separate update call
+        service.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body=update_body).execute()
 
     print(json.dumps({
         "ok": True,
-        "tableId": table_result.get("tableId"),
+        "tableId": table_id,
         "range": table_result.get("range")
     }, ensure_ascii=False))
 
