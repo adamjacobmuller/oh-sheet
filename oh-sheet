@@ -585,34 +585,9 @@ def command_tables_create(args: argparse.Namespace) -> None:
     table_result = ((result.get("replies") or [{}])[0].get("addTable") or {})
     table_id = table_result.get("tableId")
 
-    # If additional properties were requested, update the table in a separate call
-    if args.header_rows is not None or args.banded_rows:
-        update_fields = []
-        table_updates = {}
-
-        if args.header_rows is not None:
-            table_updates["headerRowIndex"] = int(args.header_rows) - 1  # 0-based
-            update_fields.append("headerRowIndex")
-
-        if args.banded_rows:
-            table_updates["bandedRows"] = {
-                "startRowIndex": table_range.get("startRowIndex", 0),
-                "endRowIndex": table_range.get("endRowIndex", 100),
-            }
-            update_fields.append("bandedRows")
-
-        update_body = {
-            "requests": [{
-                "updateTable": {
-                    "tableId": table_id,
-                    "table": table_updates,
-                    "fields": ",".join(update_fields)
-                }
-            }]
-        }
-
-        # Make separate update call
-        service.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body=update_body).execute()
+    # Warn about unsupported features
+    if args.header_rows is not None:
+        print(f"Warning: Header rows ({args.header_rows}) not supported by current API implementation", file=sys.stderr)
 
     print(json.dumps({
         "ok": True,
