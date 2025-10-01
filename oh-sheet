@@ -566,8 +566,9 @@ def command_tables_create(args: argparse.Namespace) -> None:
     # Find the sheet to create table in
     sheet = _find_sheet_by_title_or_id(service, spreadsheet_id, title=args.tab, sheet_id=args.sheet_id)
 
-    # Parse the range
+    # Parse the range and add the sheet ID
     table_range = _parse_table_range(args.range)
+    table_range["sheetId"] = sheet["sheetId"]
 
     # Create table with just the range first (API only allows range during creation)
     body = {
@@ -632,6 +633,9 @@ def command_tables_update(args: argparse.Namespace) -> None:
     # Handle banded rows using UpdateBanding request instead of UpdateTable
     if args.banded_rows is not None:
         table_range = table.get("range", {})
+        # Ensure the range has the correct sheetId from the table lookup
+        if "sheetId" not in table_range and table.get("sheetId"):
+            table_range["sheetId"] = table.get("sheetId")
 
         if args.banded_rows:
             # Create banded rows
