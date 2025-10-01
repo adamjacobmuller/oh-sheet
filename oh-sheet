@@ -255,7 +255,7 @@ def _get_tables_metadata(service, spreadsheet_id: str) -> List[dict]:
         service.spreadsheets()
         .get(
             spreadsheetId=spreadsheet_id,
-            fields="sheets(properties(sheetId,title),tables(tableId,range,columns(header,dataSourceFormula,hidden),headerRowIndex,bandedRows,filters))",
+            fields="sheets(properties(sheetId,title),tables(tableId,range,headerRowIndex,bandedRows))",
         )
         .execute()
     )
@@ -516,7 +516,7 @@ def command_tables_list(args: argparse.Namespace) -> None:
         print("No tables found in spreadsheet")
         return
 
-    headers = ["TABLE ID", "SHEET", "RANGE", "COLUMNS", "HAS FILTERS"]
+    headers = ["TABLE ID", "SHEET", "RANGE", "COLUMNS", "BANDED ROWS"]
     rows = []
     for table in tables:
         table_range = table.get("range", {})
@@ -534,15 +534,16 @@ def command_tables_list(args: argparse.Namespace) -> None:
             return result
 
         range_str = f"{col_to_letter(start_col)}{start_row}:{col_to_letter(end_col-1)}{end_row}"
-        columns = len(table.get("columns", []))
-        has_filters = "Yes" if table.get("filters") else "No"
+        columns = table.get("columns", [])
+        columns_count = len(columns) if isinstance(columns, list) else 0
+        has_banded_rows = "Yes" if table.get("bandedRows") else "No"
 
         rows.append([
             table.get("tableId", ""),
             table.get("sheetTitle", ""),
             range_str,
-            str(columns),
-            has_filters,
+            str(columns_count),
+            has_banded_rows,
         ])
 
     # Compute column widths
