@@ -627,14 +627,43 @@ def command_tables_update(args: argparse.Namespace) -> None:
     # Find the table
     table = _find_table_by_id(service, spreadsheet_id, args.table_id)
 
-    # For now, only support range updates to avoid field name issues
-    # TODO: Add support for headerRowIndex and bandedRows when API field names are confirmed
-    if args.header_rows is not None or args.banded_rows is not None:
-        print("Warning: header-rows and banded-rows updates not yet supported due to API field name issues", file=sys.stderr)
-        # Could implement these as separate UpdateTable calls if field names are resolved
+    requests = []
 
-    # Always update range if provided (though CLI doesn't currently support range updates)
-    print(json.dumps({"ok": True, "tableId": args.table_id, "message": "Table update completed (range updates only for now)"}, ensure_ascii=False))
+    # Handle banded rows using UpdateBanding request instead of UpdateTable
+    if args.banded_rows is not None:
+        table_range = table.get("range", {})
+
+        if args.banded_rows:
+            # Create banded rows
+            banding_request = {
+                "addBanding": {
+                    "bandedRange": {
+                        "range": table_range,
+                        "rowProperties": {
+                            "headerColor": {"red": 0.9, "green": 0.9, "blue": 0.9},  # Light gray
+                            "firstBandColor": {"red": 1.0, "green": 1.0, "blue": 1.0},  # White
+                            "secondBandColor": {"red": 0.95, "green": 0.95, "blue": 0.95}  # Very light gray
+                        }
+                    }
+                }
+            }
+            requests.append(banding_request)
+        else:
+            # Remove banded rows - would need to find existing banding ID
+            # For now, skip removal as it's more complex
+            print("Warning: Removing banded rows not yet implemented", file=sys.stderr)
+
+    # Handle header rows - this might not be directly updateable
+    if args.header_rows is not None:
+        # For now, just warn that this isn't implemented
+        print(f"Warning: Updating header rows to {args.header_rows} not yet supported", file=sys.stderr)
+
+    if requests:
+        body = {"requests": requests}
+        service.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body=body).execute()
+        print(json.dumps({"ok": True, "tableId": args.table_id, "updated": ["bandedRows"] if args.banded_rows else []}, ensure_ascii=False))
+    else:
+        print(json.dumps({"ok": True, "tableId": args.table_id, "message": "No updates performed"}, ensure_ascii=False))
 
 
 def command_tables_delete(args: argparse.Namespace) -> None:
@@ -984,9 +1013,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_tables_update = tables_sub.add_parser("update", help="Update table properties")
     p_tables_update.add_argument("--spreadsheet", required=True, help="Spreadsheet ID or full URL")
     p_tables_update.add_argument("--table-id", required=True, help="Table ID to update")
-    p_tables_update.add_argument("--header-rows", type=int, help="Update number of header rows (not yet implemented)")
-    p_tables_update.add_argument("--banded-rows", action="store_true", help="Enable banded rows (not yet implemented)")
-    p_tables_update.add_argument("--no-banded-rows", action="store_false", dest="banded_rows", help="Disable banded rows (not yet implemented)")
+    p_tables_update.add_argument("--header-rows", type=int, help="Update number of header rows (not supported by API)")
+    p_tables_update.add_argument("--banded-rows", action="store_true", help="Enable alternating row colors")
+    p_tables_update.add_argument("--no-banded-rows", action="store_false", dest="banded_rows", help="Disable alternating row colors (not yet implemented)")
     p_tables_update.set_defaults(func=command_tables_update)
 
     p_tables_delete = tables_sub.add_parser("delete", help="Delete a table")
