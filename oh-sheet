@@ -249,6 +249,74 @@ def _find_sheet_by_title_or_id(
     raise ValueError("Provide either a title or sheet_id")
 
 
+def _get_tables_metadata(service, spreadsheet_id: str) -> List[dict]:
+    """Get all tables in the spreadsheet."""
+    meta = (
+        service.spreadsheets()
+        .get(
+            spreadsheetId=spreadsheet_id,
+            fields="sheets(properties(sheetId,title),tables(tableId,range,columns(header,dataSourceFormula,hidden),headerRowIndex,bandedRows,filters))",
+        )
+        .execute()
+    )
+
+    tables = []
+    for sheet in meta.get("sheets", []):
+        sheet_props = sheet.get("properties", {})
+        for table in sheet.get("tables", []):
+            table_data = dict(table)
+            table_data["sheetId"] = sheet_props.get("sheetId")
+            table_data["sheetTitle"] = sheet_props.get("title")
+            tables.append(table_data)
+    return tables
+
+
+def _find_table_by_id(service, spreadsheet_id: str, table_id: str) -> dict:
+    """Find a table by its ID."""
+    tables = _get_tables_metadata(service, spreadsheet_id)
+    for table in tables:
+        if table.get("tableId") == table_id:
+            return table
+    raise ValueError(f"No table with ID '{table_id}' exists")
+
+
+def _parse_table_range(range_str: str) -> dict:
+    """Parse A1 notation range into table range format."""
+    # Handle simple ranges like A1:B10 or A:B
+    if ":" not in range_str:
+        # Single cell, expand to reasonable table
+        return {"startRowIndex": 0, "endRowIndex": 100, "startColumnIndex": 0, "endColumnIndex": 10}
+
+    parts = range_str.split(":")
+    if len(parts) != 2:
+        raise ValueError("Invalid range format. Use A1:B10 or similar")
+
+    # Simple parsing - could be enhanced for full A1 notation support
+    start_cell = parts[0]
+    end_cell = parts[1]
+
+    # For now, assume A1:B10 format and convert to indices
+    # This is a simplified implementation
+    import re
+    start_match = re.match(r"([A-Z]+)(\d+)", start_cell)
+    end_match = re.match(r"([A-Z]+)(\d+)", end_cell)
+
+    if not start_match or not end_match:
+        raise ValueError("Range must be in A1:B10 format")
+
+    start_col = ord(start_match.group(1)) - ord('A')
+    start_row = int(start_match.group(2)) - 1
+    end_col = ord(end_match.group(1)) - ord('A') + 1
+    end_row = int(end_match.group(2))
+
+    return {
+        "startRowIndex": start_row,
+        "endRowIndex": end_row,
+        "startColumnIndex": start_col,
+        "endColumnIndex": end_col,
+    }
+
+
 def command_read(args: argparse.Namespace) -> None:
     spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
     service = build_sheets_service_from_context(args.ctx)
@@ -432,6 +500,163 @@ def command_tabs_duplicate(args: argparse.Namespace) -> None:
             ensure_ascii=False,
         )
     )
+
+
+def command_tables_list(args: argparse.Namespace) -> None:
+    spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
+    service = build_sheets_service_from_context(args.ctx)
+    tables = _get_tables_metadata(service, spreadsheet_id)
+
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, "tables": tables}, ensure_ascii=False))
+        return
+
+    # Table output
+    if not tables:
+        print("No tables found in spreadsheet")
+        return
+
+    headers = ["TABLE ID", "SHEET", "RANGE", "COLUMNS", "HAS FILTERS"]
+    rows = []
+    for table in tables:
+        table_range = table.get("range", {})
+        start_row = table_range.get("startRowIndex", 0) + 1
+        end_row = table_range.get("endRowIndex", 0)
+        start_col = table_range.get("startColumnIndex", 0)
+        end_col = table_range.get("endColumnIndex", 0)
+
+        # Convert column indices to letters (simplified)
+        def col_to_letter(n):
+            result = ""
+            while n >= 0:
+                result = chr(n % 26 + ord('A')) + result
+                n = n // 26 - 1
+            return result
+
+        range_str = f"{col_to_letter(start_col)}{start_row}:{col_to_letter(end_col-1)}{end_row}"
+        columns = len(table.get("columns", []))
+        has_filters = "Yes" if table.get("filters") else "No"
+
+        rows.append([
+            table.get("tableId", ""),
+            table.get("sheetTitle", ""),
+            range_str,
+            str(columns),
+            has_filters,
+        ])
+
+    # Compute column widths
+    widths = [len(h) for h in headers]
+    for r in rows:
+        for i, cell in enumerate(r):
+            widths[i] = max(widths[i], len(cell))
+
+    def fmt_row(r):
+        return "  ".join(cell.ljust(widths[i]) for i, cell in enumerate(r))
+
+    print(fmt_row(headers))
+    print(fmt_row(["-" * w for w in widths]))
+    for r in rows:
+        print(fmt_row(r))
+
+
+def command_tables_create(args: argparse.Namespace) -> None:
+    spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
+    service = build_sheets_service_from_context(args.ctx)
+
+    # Find the sheet to create table in
+    sheet = _find_sheet_by_title_or_id(service, spreadsheet_id, title=args.tab, sheet_id=args.sheet_id)
+
+    # Parse the range
+    table_range = _parse_table_range(args.range)
+
+    # Build table properties
+    table_properties = {
+        "range": table_range,
+    }
+
+    if args.header_rows is not None:
+        table_properties["headerRowIndex"] = int(args.header_rows) - 1  # 0-based
+
+    if args.banded_rows:
+        table_properties["bandedRows"] = {
+            "startRowIndex": table_range.get("startRowIndex", 0),
+            "endRowIndex": table_range.get("endRowIndex", 100),
+        }
+
+    body = {
+        "requests": [{
+            "addTable": {
+                "table": table_properties
+            }
+        }]
+    }
+
+    result = service.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body=body).execute()
+    table_result = ((result.get("replies") or [{}])[0].get("addTable") or {})
+
+    print(json.dumps({
+        "ok": True,
+        "tableId": table_result.get("tableId"),
+        "range": table_result.get("range")
+    }, ensure_ascii=False))
+
+
+def command_tables_update(args: argparse.Namespace) -> None:
+    spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
+    service = build_sheets_service_from_context(args.ctx)
+
+    # Find the table
+    table = _find_table_by_id(service, spreadsheet_id, args.table_id)
+
+    update_fields = []
+    table_updates = {}
+
+    if args.header_rows is not None:
+        table_updates["headerRowIndex"] = int(args.header_rows) - 1  # 0-based
+        update_fields.append("headerRowIndex")
+
+    if args.banded_rows is not None:
+        if args.banded_rows:
+            table_updates["bandedRows"] = {
+                "startRowIndex": table["range"].get("startRowIndex", 0),
+                "endRowIndex": table["range"].get("endRowIndex", 100),
+            }
+        else:
+            table_updates["bandedRows"] = None
+        update_fields.append("bandedRows")
+
+    body = {
+        "requests": [{
+            "updateTable": {
+                "tableId": args.table_id,
+                "table": table_updates,
+                "fields": ",".join(update_fields)
+            }
+        }]
+    }
+
+    service.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body=body).execute()
+    print(json.dumps({"ok": True, "tableId": args.table_id, "updated": update_fields}, ensure_ascii=False))
+
+
+def command_tables_delete(args: argparse.Namespace) -> None:
+    spreadsheet_id = extract_spreadsheet_id(args.spreadsheet)
+    service = build_sheets_service_from_context(args.ctx)
+
+    # Verify table exists
+    table = _find_table_by_id(service, spreadsheet_id, args.table_id)
+
+    body = {
+        "requests": [{
+            "deleteTable": {
+                "tableId": args.table_id
+            }
+        }]
+    }
+
+    service.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body=body).execute()
+    print(json.dumps({"ok": True, "tableId": args.table_id, "deleted": True}, ensure_ascii=False))
 
 
 def command_ctx_list(args: argparse.Namespace) -> None:
@@ -740,6 +965,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_tabs_duplicate.add_argument("--new-title", dest="new_title", help="New tab title for duplicate")
     p_tabs_duplicate.add_argument("--index", type=int, help="Insert position (0-based)")
     p_tabs_duplicate.set_defaults(func=command_tabs_duplicate)
+
+    # tables management
+    p_tables = subparsers.add_parser("tables", help="Manage tables within spreadsheets")
+    tables_sub = p_tables.add_subparsers(dest="tables_command", required=True)
+
+    p_tables_list = tables_sub.add_parser("list", help="List all tables in a spreadsheet")
+    p_tables_list.add_argument("--spreadsheet", required=True, help="Spreadsheet ID or full URL")
+    p_tables_list.add_argument("--json", action="store_true", help="Output JSON instead of a table")
+    p_tables_list.set_defaults(func=command_tables_list)
+
+    p_tables_create = tables_sub.add_parser("create", help="Create a new table")
+    p_tables_create.add_argument("--spreadsheet", required=True, help="Spreadsheet ID or full URL")
+    p_tables_create.add_argument("--tab", help="Sheet/tab to create table in")
+    p_tables_create.add_argument("--sheet-id", type=int, help="Sheet ID to create table in (alternative to --tab)")
+    p_tables_create.add_argument("--range", required=True, help="Range for the table (e.g., A1:D10)")
+    p_tables_create.add_argument("--header-rows", type=int, help="Number of header rows (1-based)")
+    p_tables_create.add_argument("--banded-rows", action="store_true", help="Enable alternating row colors")
+    p_tables_create.set_defaults(func=command_tables_create)
+
+    p_tables_update = tables_sub.add_parser("update", help="Update table properties")
+    p_tables_update.add_argument("--spreadsheet", required=True, help="Spreadsheet ID or full URL")
+    p_tables_update.add_argument("--table-id", required=True, help="Table ID to update")
+    p_tables_update.add_argument("--header-rows", type=int, help="Update number of header rows")
+    p_tables_update.add_argument("--banded-rows", action="store_true", help="Enable banded rows")
+    p_tables_update.add_argument("--no-banded-rows", action="store_false", dest="banded_rows", help="Disable banded rows")
+    p_tables_update.set_defaults(func=command_tables_update)
+
+    p_tables_delete = tables_sub.add_parser("delete", help="Delete a table")
+    p_tables_delete.add_argument("--spreadsheet", required=True, help="Spreadsheet ID or full URL")
+    p_tables_delete.add_argument("--table-id", required=True, help="Table ID to delete")
+    p_tables_delete.set_defaults(func=command_tables_delete)
 
     return parser
 
